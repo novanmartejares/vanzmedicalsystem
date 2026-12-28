@@ -10,12 +10,17 @@ import {
   Upload,
 } from "lucide-react";
 import type { ComplianceBatch } from "@/types/database";
-import type {
-  ParsedApeLabRow,
-  ParsedComplianceMetadata,
-  ParsedCompliancePatient,
-  ParsedMerRow,
-  ParsedXrayRow,
+import {
+  chunkArray,
+  parseApeLabWorkbook,
+  parseComplianceWorkbook,
+  parseMerWorkbook,
+  parseXrayWorkbook,
+  type ParsedApeLabRow,
+  type ParsedComplianceMetadata,
+  type ParsedCompliancePatient,
+  type ParsedMerRow,
+  type ParsedXrayRow,
 } from "@/lib/parsers";
 
 type UploadTab = "compliance" | "ape" | "mer_ape" | "mer_peme" | "xray";
@@ -43,6 +48,7 @@ export function UploadCenterClient() {
   const [file, setFile] = useState<File | null>(null);
   const [parsing, setParsing] = useState(false);
   const [committing, setCommitting] = useState(false);
+  const [progressText, setProgressText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
@@ -89,10 +95,16 @@ export function UploadCenterClient() {
     setCompliancePreview(null);
     setExamPreview(null);
     setManualMatches({});
+    setProgressText(null);
     setError(null);
     setSuccessMsg(null);
   }
 
+  /**
+   * Parses .xls/.xlsx files directly in the browser so 10MB-50MB legacy Excel workbooks
+   * with 500 printable sheets never hit Next.js proxy limits or Vercel's 4.5MB body cap.
+   * Only lightweight cleaned JSON rows (~50-200 KB) are sent to the server.
+   */
   async function handleParse() {
     if (!file) return;
     setParsing(true);
@@ -101,42 +113,89 @@ export function UploadCenterClient() {
     setCompliancePreview(null);
     setExamPreview(null);
     setManualMatches({});
+    setProgressText("Reading workbook locally in browser...");
 
     try {
-      const form = new FormData();
-      form.append("file", file);
-      form.append("uploadType", tab);
-      if (tab !== "compliance" && targetBatchId) {
-        form.append("batchId", targetBatchId);
-      }
-
-      const res = await fetch("/api/uploads/parse", { method: "POST", body: form });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Failed to parse Excel file");
+      const buffer = await file.arrayBuffer();
+      const bytes = new Uint8Array(buffer);
 
       if (tab === "compliance") {
+        const parsed = parseComplianceWorkbook(
+          bytes,
+          file.name.replace(/\.(xlsx|xls)$/i, "")
+        );
         setCompliancePreview({
-          filename: json.filename,
-          metadata: json.metadata,
-          patients: json.patients ?? [],
-          skippedRows: json.skippedRows ?? 0,
-          warnings: json.warnings ?? [],
+          filename: file.name,
+          metadata: parsed.metadata,
+          patients: parsed.patients,
+          skippedRows: parsed.skippedRows,
+          warnings: parsed.warnings,
         });
-      } else {
-        setExamPreview({
-          uploadType: tab,
-          batchId: json.batchId,
-          filename: json.filename,
-          skippedBlankSlots: json.skippedBlankSlots ?? 0,
-          warnings: json.warnings ?? [],
-          reconciled: json.reconciled ?? [],
-          patientOptions: json.patientOptions ?? [],
-        });
+        return;
       }
+
+      // Parse the specific database sheet(s) locally in browser
+      let payload: Record<string, unknown>;
+      if (tab === "ape") {
+        const parsed = parseApeLabWorkbook(bytes);
+        payload = {
+          uploadType: "ape",
+          batchId: targetBatchId || null,
+          filename: file.name,
+          metadata: parsed.metadata,
+          rows: parsed.rows,
+          skippedBlankSlots: parsed.skippedBlankSlots,
+          warnings: parsed.warnings,
+        };
+      } else if (tab === "xray") {
+        const parsed = parseXrayWorkbook(bytes);
+        payload = {
+          uploadType: "xray",
+          batchId: targetBatchId || null,
+          filename: file.name,
+          metadata: parsed.metadata,
+          rows: parsed.rows,
+          skippedBlankSlots: parsed.skippedBlankSlots,
+          warnings: parsed.warnings,
+        };
+      } else {
+        const forcedType = tab === "mer_peme" ? "PEME" : "APE";
+        const parsed = parseMerWorkbook(bytes, forcedType);
+        payload = {
+          uploadType: tab,
+          detectedType: parsed.detectedType,
+          batchId: targetBatchId || null,
+          filename: file.name,
+          metadata: parsed.metadata,
+          rows: parsed.rows,
+          skippedBlankSlots: parsed.skippedBlankSlots,
+          warnings: parsed.warnings,
+        };
+      }
+
+      setProgressText("Matching parsed rows against Compliance batch...");
+      const res = await fetch("/api/uploads/parse", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "Failed to reconcile workbook");
+
+      setExamPreview({
+        uploadType: tab,
+        batchId: json.batchId,
+        filename: json.filename,
+        skippedBlankSlots: json.skippedBlankSlots ?? 0,
+        warnings: json.warnings ?? [],
+        reconciled: json.reconciled ?? [],
+        patientOptions: json.patientOptions ?? [],
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to parse workbook");
     } finally {
       setParsing(false);
+      setProgressText(null);
     }
   }
 
@@ -145,30 +204,48 @@ export function UploadCenterClient() {
     setCommitting(true);
     setError(null);
     try {
-      const res = await fetch("/api/uploads/commit", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          uploadType: "compliance",
-          filename: compliancePreview.filename,
-          metadata: compliancePreview.metadata,
-          patients: compliancePreview.patients,
-        }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Failed to import compliance batch");
+      // Send in client-side chunks of 150 patients so huge 1,500+ rosters stay well below payload limits
+      const chunks = chunkArray(compliancePreview.patients, 150);
+      let batchId: string | null = null;
+      let totalImported = 0;
+
+      for (let i = 0; i < chunks.length; i++) {
+        setProgressText(
+          `Importing chunk ${i + 1} of ${chunks.length} (${totalImported.toLocaleString()} / ${compliancePreview.patients.length.toLocaleString()} patients)...`
+        );
+        const res: Response = await fetch("/api/uploads/commit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            uploadType: "compliance",
+            batchId,
+            filename: compliancePreview.filename,
+            metadata: compliancePreview.metadata,
+            patients: chunks[i],
+          }),
+        });
+        const json: {
+          batchId?: string;
+          importedCount?: number;
+          error?: string;
+        } = await res.json();
+        if (!res.ok) throw new Error(json.error || "Failed to import compliance chunk");
+        if (!batchId && json.batchId) batchId = json.batchId;
+        totalImported += json.importedCount ?? chunks[i].length;
+      }
 
       setSuccessMsg(
-        `Successfully imported ${json.importedCount.toLocaleString()} patients in ${json.chunksProcessed} chunk(s) into a new active Compliance batch!`
+        `Successfully imported ${totalImported.toLocaleString()} patients in ${chunks.length} chunk(s) into a new active Compliance batch!`
       );
       setCompliancePreview(null);
       setFile(null);
       await loadBatches();
-      if (json.batchId) setTargetBatchId(json.batchId);
+      if (batchId) setTargetBatchId(batchId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Commit failed");
     } finally {
       setCommitting(false);
+      setProgressText(null);
     }
   }
 
@@ -179,35 +256,52 @@ export function UploadCenterClient() {
         patientId: manualMatches[idx] || entry.match.patientId,
         row: entry.row,
       }))
-      .filter((x): x is { patientId: string; row: ReconciledEntry["row"] } => Boolean(x.patientId));
+      .filter(
+        (x): x is { patientId: string; row: ReconciledEntry["row"] } =>
+          Boolean(x.patientId)
+      );
 
     if (readyItems.length === 0) {
-      setError("No matched rows ready to import. Match at least one row to a patient.");
+      setError(
+        "No matched rows ready to import. Match at least one row to a patient."
+      );
       return;
     }
 
     setCommitting(true);
     setError(null);
     try {
-      const res = await fetch("/api/uploads/commit", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          uploadType: examPreview.uploadType,
-          batchId: examPreview.batchId,
-          items: readyItems,
-        }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Failed to commit exam results");
+      // Commit in clean client-side chunks of 100 exam records (safe for continuation files & Vercel limits)
+      const chunks = chunkArray(readyItems, 100);
+      let totalImported = 0;
+      let totalLocked = 0;
+
+      for (let i = 0; i < chunks.length; i++) {
+        setProgressText(
+          `Saving batch ${i + 1} of ${chunks.length} (${totalImported} / ${readyItems.length} records)...`
+        );
+        const res = await fetch("/api/uploads/commit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            uploadType: examPreview.uploadType,
+            batchId: examPreview.batchId,
+            items: chunks[i],
+          }),
+        });
+        const json = await res.json();
+        if (!res.ok) throw new Error(json.error || "Failed to commit exam results");
+        totalImported += json.importedCount ?? 0;
+        totalLocked += json.skippedLockedCount ?? 0;
+      }
 
       const lockedNote =
-        json.skippedLockedCount > 0
-          ? ` (${json.skippedLockedCount} QC-approved record(s) were protected from overwrite.)`
+        totalLocked > 0
+          ? ` (${totalLocked} QC-approved record(s) were protected from overwrite.)`
           : "";
 
       setSuccessMsg(
-        `Imported ${json.importedCount} exam result(s) into Pending QC for Doctor review.${lockedNote}`
+        `Imported ${totalImported} exam result(s) into Pending QC for Doctor review. Previously uploaded records for other patients in this batch remain untouched.${lockedNote}`
       );
       setExamPreview(null);
       setFile(null);
@@ -215,6 +309,7 @@ export function UploadCenterClient() {
       setError(err instanceof Error ? err.message : "Commit failed");
     } finally {
       setCommitting(false);
+      setProgressText(null);
     }
   }
 
@@ -231,10 +326,10 @@ export function UploadCenterClient() {
           Upload & Import Center
         </h1>
         <p className="mt-1 text-sm text-slate-500">
-          Parse legacy <code className="font-mono">.xls</code> (BIFF8) and{" "}
-          <code className="font-mono">.xlsx</code> clinical templates safely — blank
-          template slots and Excel <code className="font-mono">#VALUE!</code> formulas
-          are automatically sanitized.
+          Parses legacy <code className="font-mono">.xls</code> (BIFF8) and{" "}
+          <code className="font-mono">.xlsx</code> clinical workbooks locally in your
+          browser — supporting continuation files (e.g., 1–150, 151–271+) and large
+          10+ MB templates without upload size errors.
         </p>
       </div>
 
@@ -318,7 +413,7 @@ export function UploadCenterClient() {
               {parsing ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  Parsing Workbook...
+                  {progressText ? "Processing..." : "Parsing Workbook..."}
                 </>
               ) : (
                 <>
@@ -329,6 +424,13 @@ export function UploadCenterClient() {
             </button>
           </div>
         </div>
+
+        {progressText && (
+          <div className="mt-3 flex items-center gap-2 text-xs font-medium text-teal-700">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            <span>{progressText}</span>
+          </div>
+        )}
 
         {error && (
           <div className="mt-4 flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">
@@ -367,7 +469,7 @@ export function UploadCenterClient() {
               {committing ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  Importing in 150-row Chunks...
+                  Importing in Chunks...
                 </>
               ) : (
                 <>
@@ -394,13 +496,19 @@ export function UploadCenterClient() {
               <tbody className="divide-y divide-slate-100">
                 {compliancePreview.patients.slice(0, 60).map((p, idx) => (
                   <tr key={idx}>
-                    <td className="px-3 py-2 font-mono text-slate-400">{p.rowNo ?? idx + 1}</td>
-                    <td className="px-3 py-2 font-semibold text-slate-800">{p.employeeName}</td>
+                    <td className="px-3 py-2 font-mono text-slate-400">
+                      {p.rowNo ?? idx + 1}
+                    </td>
+                    <td className="px-3 py-2 font-semibold text-slate-800">
+                      {p.employeeName}
+                    </td>
                     <td className="px-3 py-2 text-slate-600">{p.company}</td>
                     <td className="px-3 py-2 text-slate-600">
                       {p.age ?? "-"} / {p.gender ?? "-"}
                     </td>
-                    <td className="px-3 py-2 font-mono text-slate-700">{p.hmoNo ?? "—"}</td>
+                    <td className="px-3 py-2 font-mono text-slate-700">
+                      {p.hmoNo ?? "—"}
+                    </td>
                     <td className="px-3 py-2 text-slate-600">
                       {p.packageTests}
                       {p.additionalTests ? ` + ${p.additionalTests}` : ""}
@@ -415,7 +523,8 @@ export function UploadCenterClient() {
           </div>
           {compliancePreview.patients.length > 60 && (
             <div className="border-t border-slate-100 bg-slate-50 px-6 py-2 text-xs text-slate-500">
-              Showing first 60 rows of {compliancePreview.patients.length.toLocaleString()} parsed patients.
+              Showing first 60 rows of{" "}
+              {compliancePreview.patients.length.toLocaleString()} parsed patients.
             </div>
           )}
         </div>
@@ -427,7 +536,8 @@ export function UploadCenterClient() {
           <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 bg-slate-50 px-6 py-4">
             <div>
               <h2 className="text-base font-bold text-[#0F2942]">
-                Match Reconciliation Preview ({examPreview.reconciled.length} populated rows)
+                Match Reconciliation Preview ({examPreview.reconciled.length} populated
+                rows)
               </h2>
               <p className="mt-0.5 text-xs text-slate-600">
                 <strong>{matchedCount}</strong> matched to Compliance patients •{" "}

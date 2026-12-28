@@ -132,6 +132,44 @@ export function buildSparseRowMap(
   return rowMap;
 }
 
+export function findSheet(
+  workbook: XLSX.WorkBook,
+  wantedName: string
+): XLSX.WorkSheet | undefined {
+  if (workbook.Sheets[wantedName]) return workbook.Sheets[wantedName];
+  const target = wantedName.trim().toLowerCase();
+  const matchKey = workbook.SheetNames.find(
+    (s) => s.trim().toLowerCase() === target
+  );
+  return matchKey ? workbook.Sheets[matchKey] : undefined;
+}
+
+/**
+ * Computes the highest populated 1-based row number from sparse worksheet keys,
+ * avoiding 1,048,575 trailing blank formatted rows while still supporting continuation
+ * workbooks that exceed 500 slots.
+ */
+export function getMaxPopulatedRow(
+  ws: XLSX.WorkSheet | undefined,
+  minEndRow = 509,
+  hardCap = 5000
+): number {
+  if (!ws) return minEndRow;
+  let maxRow = minEndRow;
+  for (const key of Object.keys(ws)) {
+    if (key.startsWith("!")) continue;
+    const cell = ws[key] as XLSX.CellObject | undefined;
+    if (!cell || cell.t === "e") continue;
+    if (cell.v === undefined && cell.w === undefined) continue;
+    const decoded = XLSX.utils.decode_cell(key);
+    const row1 = decoded.r + 1;
+    if (row1 <= hardCap && row1 > maxRow) {
+      maxRow = row1;
+    }
+  }
+  return maxRow;
+}
+
 /**
  * Reads only the specified sheets from an Excel ArrayBuffer / Buffer so 500-sheet .xls files parse fast.
  */

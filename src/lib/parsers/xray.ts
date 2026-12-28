@@ -1,4 +1,6 @@
 import {
+  findSheet,
+  getMaxPopulatedRow,
   normalizeName,
   readCell,
   readSelectedSheets,
@@ -96,9 +98,9 @@ export function parseXrayWorkbook(
     "CHEST PA",
   ]);
 
-  const wsLogin = workbook.Sheets["LOG IN"];
-  const wsMaster = workbook.Sheets["MASTERLIST"];
-  const wsChestPa = workbook.Sheets["CHEST PA"];
+  const wsLogin = findSheet(workbook, "LOG IN");
+  const wsMaster = findSheet(workbook, "MASTERLIST");
+  const wsChestPa = findSheet(workbook, "CHEST PA");
 
   const warnings: string[] = [];
 
@@ -126,9 +128,9 @@ export function parseXrayWorkbook(
   const rows: ParsedXrayRow[] = [];
   let skippedBlankSlots = 0;
 
-  // DOC CAROLINO FORMAT supports up to 500 rows (100 in standard template) starting row 10
-  for (let idx = 0; idx < 500; idx++) {
-    const r = 10 + idx;
+  const maxRow = getMaxPopulatedRow(wsMaster, 509, 5000);
+  for (let r = 10; r <= maxRow; r++) {
+    const idx = r - 10;
     const patientName = sanitizeNameValue(readCell(wsMaster, "D", r));
     if (!patientName) {
       // Only count as skipped slot if template row marker exists

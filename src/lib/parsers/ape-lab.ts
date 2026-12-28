@@ -1,5 +1,7 @@
 import type { ChemistryItem } from "@/types/database";
 import {
+  findSheet,
+  getMaxPopulatedRow,
   normalizeName,
   readCell,
   readCellRawNumber,
@@ -92,11 +94,11 @@ export function parseApeLabWorkbook(
     "URINALYSIS",
   ]);
 
-  const wsLogin = workbook.Sheets["LOG IN"];
-  const wsMaster = workbook.Sheets["MASTERLIST"];
-  const wsCbc = workbook.Sheets["CBC"];
-  const wsUrine = workbook.Sheets["URINALYSIS"];
-  const wsFecal = workbook.Sheets["FECALYSIS"];
+  const wsLogin = findSheet(workbook, "LOG IN");
+  const wsMaster = findSheet(workbook, "MASTERLIST");
+  const wsCbc = findSheet(workbook, "CBC");
+  const wsUrine = findSheet(workbook, "URINALYSIS");
+  const wsFecal = findSheet(workbook, "FECALYSIS");
 
   const warnings: string[] = [];
 
@@ -112,13 +114,13 @@ export function parseApeLabWorkbook(
   const rows: ParsedApeLabRow[] = [];
   let skippedBlankSlots = 0;
 
-  // Template supports up to 500 slots: MASTERLIST rows 10..509 align with CBC rows 7..506,
-  // URINALYSIS rows 10..509, and FECALYSIS rows 10..509.
-  for (let idx = 0; idx < 500; idx++) {
-    const masterRow = 10 + idx;
+  // MASTERLIST rows 10..maxRow align with CBC rows 7+(r-10), URINALYSIS & FECALYSIS rows r
+  const maxMasterRow = getMaxPopulatedRow(wsMaster, 509, 5000);
+  for (let masterRow = 10; masterRow <= maxMasterRow; masterRow++) {
+    const idx = masterRow - 10;
     const cbcRow = 7 + idx;
-    const urineRow = 10 + idx;
-    const fecalRow = 10 + idx;
+    const urineRow = masterRow;
+    const fecalRow = masterRow;
 
     const patientName =
       sanitizeNameValue(readCell(wsMaster, "B", masterRow)) ??

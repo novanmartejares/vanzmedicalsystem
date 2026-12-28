@@ -5,6 +5,8 @@ import type {
   PhysicalFindingsMap,
 } from "@/types/database";
 import {
+  findSheet,
+  getMaxPopulatedRow,
   normalizeName,
   readCell,
   readCellRawNumber,
@@ -131,8 +133,10 @@ export function parseMerWorkbook(
   data: Buffer | Uint8Array | ArrayBuffer,
   forcedType?: MerExamType
 ): MerParseResult {
-  const { workbook } = readSelectedSheets(data, ["MER Database"]);
-  const ws = workbook.Sheets["MER Database"];
+  const { workbook, foundSheets } = readSelectedSheets(data, ["MER Database"]);
+  const ws =
+    findSheet(workbook, "MER Database") ??
+    (foundSheets[0] ? workbook.Sheets[foundSheets[0]] : undefined);
   const warnings: string[] = [];
 
   if (!ws) {
@@ -159,9 +163,10 @@ export function parseMerWorkbook(
   const rows: ParsedMerRow[] = [];
   let skippedBlankSlots = 0;
 
-  // MER Database rows 10..509 (500 pre-numbered slots)
-  for (let idx = 0; idx < 500; idx++) {
-    const r = 10 + idx;
+  // MER Database normally starts at row 10; scan up to actual populated end row (supports 151-271 & 500+ continuations)
+  const maxRow = getMaxPopulatedRow(ws, 509, 5000);
+  for (let r = 10; r <= maxRow; r++) {
+    const idx = r - 10;
     const patientName = sanitizeNameValue(readCell(ws, "B", r));
     if (!patientName) {
       if (readCell(ws, "A", r) !== null) skippedBlankSlots++;

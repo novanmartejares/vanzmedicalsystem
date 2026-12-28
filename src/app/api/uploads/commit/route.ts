@@ -178,13 +178,22 @@ export async function POST(request: Request) {
       return locked;
     }
 
+    // Helper: deduplicate by patientId (latest row wins) so Postgres ON CONFLICT never hits a row twice in one batch
+    function dedupeByPatientId<T extends { patientId: string }>(list: T[]): T[] {
+      const map = new Map<string, T>();
+      for (const item of list) {
+        if (item.patientId) map.set(item.patientId, item);
+      }
+      return [...map.values()];
+    }
+
     // 2. APE LAB COMMIT
     if (uploadType === "ape") {
       const items = (body.items ?? []) as Array<{
         patientId: string;
         row: ParsedApeLabRow;
       }>;
-      const validItems = items.filter((i) => i.patientId);
+      const validItems = dedupeByPatientId(items);
       const lockedSet = await filterLockedForEncoder(
         "ape_results",
         validItems.map((i) => i.patientId)
@@ -276,7 +285,7 @@ export async function POST(request: Request) {
         patientId: string;
         row: ParsedXrayRow;
       }>;
-      const validItems = items.filter((i) => i.patientId);
+      const validItems = dedupeByPatientId(items);
       const lockedSet = await filterLockedForEncoder(
         "xray_results",
         validItems.map((i) => i.patientId)
@@ -336,7 +345,7 @@ export async function POST(request: Request) {
         patientId: string;
         row: ParsedMerRow;
       }>;
-      const validItems = items.filter((i) => i.patientId);
+      const validItems = dedupeByPatientId(items);
       const lockedSet = await filterLockedForEncoder(
         "mer_results",
         validItems.map((i) => i.patientId)
