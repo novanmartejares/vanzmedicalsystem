@@ -3,8 +3,10 @@
 import { useEffect, useState } from "react";
 import {
   AlertTriangle,
+  ExternalLink,
   Lock,
   Plus,
+  RefreshCw,
   Save,
   Trash2,
   Unlock,
@@ -910,7 +912,76 @@ export function ExamEditorModal({
               </div>
 
               {/* Lab & Diagnostic Summary */}
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-teal-700">
+                    Diagnostic & Laboratory Summary
+                  </h3>
+                  {(patient.xray || patient.ape) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextMer = { ...mer };
+                        if (patient.xray) {
+                          if (patient.xray.xray_no) {
+                            nextMer.chest_xray_no = patient.xray.xray_no;
+                          }
+                          if (patient.xray.impression) {
+                            nextMer.chest_xray_impression = patient.xray.impression;
+                          }
+                        }
+                        if (patient.ape) {
+                          if (
+                            patient.ape.hemoglobin ||
+                            patient.ape.hematocrit ||
+                            patient.ape.wbc
+                          ) {
+                            nextMer.lab_cbc =
+                              patient.ape.lab_remarks &&
+                              /anemia|leuko|thrombo|elevated|low|high/i.test(
+                                patient.ape.lab_remarks
+                              )
+                                ? patient.ape.lab_remarks
+                                : "Normal";
+                          }
+                          if (
+                            patient.ape.urine_color ||
+                            patient.ape.urine_protein ||
+                            patient.ape.urine_sugar
+                          ) {
+                            const flags: string[] = [];
+                            if (
+                              patient.ape.urine_sugar &&
+                              !/^neg/i.test(patient.ape.urine_sugar)
+                            ) {
+                              flags.push(`Sugar: ${patient.ape.urine_sugar}`);
+                            }
+                            if (
+                              patient.ape.urine_protein &&
+                              !/^neg/i.test(patient.ape.urine_protein)
+                            ) {
+                              flags.push(`Protein: ${patient.ape.urine_protein}`);
+                            }
+                            nextMer.lab_urinalysis =
+                              flags.length > 0 ? flags.join(", ") : "Normal";
+                          }
+                          if (patient.ape.fecal_ova_parasites) {
+                            nextMer.lab_fecalysis = patient.ape.fecal_ova_parasites;
+                          }
+                        }
+                        setMer(nextMer);
+                        setNotice(
+                          "Auto-filled X-Ray & Lab summary fields from uploaded records. Click Save Changes to persist."
+                        );
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-teal-200 bg-teal-50 px-2.5 py-1 text-xs font-semibold text-teal-800 hover:bg-teal-100"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      Auto-Fill from X-Ray & APE
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                 <label className="block">
                   <span className="text-[11px] font-semibold text-slate-600">Chest X-Ray No.</span>
                   <input
@@ -1012,6 +1083,7 @@ export function ExamEditorModal({
                     />
                   </label>
                 )}
+              </div>
               </div>
 
               {/* Diagnoses & Recommendations with Preset Picker */}
@@ -1212,6 +1284,17 @@ export function ExamEditorModal({
               : "Saving submits exam into Pending QC for Doctor review."}
           </div>
           <div className="flex items-center gap-2">
+            {tab !== "demographics" && currentExamRecord && (
+              <a
+                href={`/api/preview/pdf/${patient.id}/${tab}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-100"
+              >
+                <ExternalLink className="h-4 w-4" />
+                Preview PDF
+              </a>
+            )}
             {userRole === "admin" &&
               tab !== "demographics" &&
               currentExamRecord?.qc_status === "qc_approved" && (

@@ -17,6 +17,7 @@ import type {
   ParsedMerRow,
   ParsedXrayRow,
 } from "@/lib/parsers";
+import { PatientMatchPicker, type PatientOption } from "./PatientMatchPicker";
 
 function chunkItems<T>(items: T[], size: number): T[][] {
   const out: T[][] = [];
@@ -37,11 +38,6 @@ interface MatchInfo {
 interface ReconciledEntry {
   row: ParsedApeLabRow | ParsedMerRow | ParsedXrayRow;
   match: MatchInfo;
-}
-
-interface PatientOption {
-  id: string;
-  label: string;
 }
 
 export function UploadCenterClient() {
@@ -77,6 +73,7 @@ export function UploadCenterClient() {
 
   // Manual match overrides: index -> patientId
   const [manualMatches, setManualMatches] = useState<Record<number, string>>({});
+  const [unmatchedOnly, setUnmatchedOnly] = useState(false);
 
   async function loadBatches() {
     const res = await fetch("/api/batches");
@@ -98,6 +95,7 @@ export function UploadCenterClient() {
     setCompliancePreview(null);
     setExamPreview(null);
     setManualMatches({});
+    setUnmatchedOnly(false);
     setProgressText(null);
     setError(null);
     setSuccessMsg(null);
@@ -260,7 +258,10 @@ export function UploadCenterClient() {
     if (!examPreview) return;
     const readyItems = examPreview.reconciled
       .map((entry, idx) => ({
-        patientId: manualMatches[idx] || entry.match.patientId,
+        patientId:
+          manualMatches[idx] !== undefined
+            ? manualMatches[idx]
+            : entry.match.patientId,
         row: entry.row,
       }))
       .filter(
@@ -321,8 +322,8 @@ export function UploadCenterClient() {
   }
 
   const matchedCount = examPreview
-    ? examPreview.reconciled.filter(
-        (e, i) => Boolean(manualMatches[i] || e.match.patientId)
+    ? examPreview.reconciled.filter((e, i) =>
+        Boolean(manualMatches[i] !== undefined ? manualMatches[i] : e.match.patientId)
       ).length
     : 0;
 
@@ -552,23 +553,38 @@ export function UploadCenterClient() {
                 {examPreview.skippedBlankSlots} blank template slot(s) ignored.
               </p>
             </div>
-            <button
-              disabled={committing || matchedCount === 0}
-              onClick={handleCommitExams}
-              className="inline-flex items-center gap-2 rounded-lg bg-teal-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-teal-700 disabled:opacity-50"
-            >
-              {committing ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  Saving to Pending QC...
-                </>
-              ) : (
-                <>
-                  <Link2 className="h-4 w-4" />
-                  Commit {matchedCount} Matched Record(s)
-                </>
-              )}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setUnmatchedOnly((v) => !v)}
+                className={`rounded-lg px-3 py-2 text-xs font-semibold transition ${
+                  unmatchedOnly
+                    ? "bg-rose-600 text-white"
+                    : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
+                }`}
+              >
+                {unmatchedOnly
+                  ? `Showing Unmatched Only (${examPreview.reconciled.length - matchedCount})`
+                  : `Filter Unmatched Only (${examPreview.reconciled.length - matchedCount})`}
+              </button>
+              <button
+                disabled={committing || matchedCount === 0}
+                onClick={handleCommitExams}
+                className="inline-flex items-center gap-2 rounded-lg bg-teal-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-teal-700 disabled:opacity-50"
+              >
+                {committing ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Saving to Pending QC...
+                  </>
+                ) : (
+                  <>
+                    <Link2 className="h-4 w-4" />
+                    Commit {matchedCount} Matched Record(s)
+                  </>
+                )}
+              </button>
+            </div>
           </div>
 
           {examPreview.warnings.length > 0 && (
@@ -591,51 +607,59 @@ export function UploadCenterClient() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {examPreview.reconciled.map((entry, idx) => {
-                    const chosenId = manualMatches[idx] ?? entry.match.patientId ?? "";
-                    return (
-                      <tr key={idx}>
-                        <td className="px-3 py-2 font-mono text-slate-400">
-                          #{entry.row.slotIndex}
-                        </td>
-                        <td className="px-3 py-2 font-semibold text-slate-900">
-                          {entry.row.patientName}
-                        </td>
-                        <td className="px-3 py-2">
-                          <span
-                            className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-                              chosenId
-                                ? "bg-emerald-50 text-emerald-700"
-                                : "bg-rose-50 text-rose-700"
-                            }`}
-                          >
-                            {manualMatches[idx]
-                              ? "manual_match"
-                              : entry.match.confidence}
-                          </span>
-                        </td>
-                        <td className="px-3 py-2">
-                          <select
-                            value={chosenId}
-                            onChange={(e) =>
-                              setManualMatches({
-                                ...manualMatches,
-                                [idx]: e.target.value,
-                              })
-                            }
-                            className="w-full max-w-md rounded-md border border-slate-300 px-2 py-1 text-xs"
-                          >
-                            <option value="">— Skip / Unmatched —</option>
-                            {examPreview.patientOptions.map((opt) => (
-                              <option key={opt.id} value={opt.id}>
-                                {opt.label}
-                              </option>
-                            ))}
-                          </select>
-                        </td>
-                      </tr>
-                    );
-                  })}
+                  {examPreview.reconciled
+                    .map((entry, idx) => ({ entry, idx }))
+                    .filter(({ entry, idx }) => {
+                      if (!unmatchedOnly) return true;
+                      const resolved =
+                        manualMatches[idx] !== undefined
+                          ? manualMatches[idx]
+                          : entry.match.patientId ?? "";
+                      return !resolved;
+                    })
+                    .map(({ entry, idx }) => {
+                      const chosenId =
+                        manualMatches[idx] !== undefined
+                          ? manualMatches[idx]
+                          : entry.match.patientId ?? "";
+                      return (
+                        <tr key={idx}>
+                          <td className="px-3 py-2 font-mono text-slate-400">
+                            #{entry.row.slotIndex}
+                          </td>
+                          <td className="px-3 py-2 font-semibold text-slate-900">
+                            {entry.row.patientName}
+                          </td>
+                          <td className="px-3 py-2">
+                            <span
+                              className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                                chosenId
+                                  ? "bg-emerald-50 text-emerald-700"
+                                  : "bg-rose-50 text-rose-700"
+                              }`}
+                            >
+                              {manualMatches[idx] !== undefined
+                                ? chosenId
+                                  ? "manual_match"
+                                  : "skipped"
+                                : entry.match.confidence}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2">
+                            <PatientMatchPicker
+                              options={examPreview.patientOptions}
+                              value={chosenId}
+                              onChange={(nextId) =>
+                                setManualMatches({
+                                  ...manualMatches,
+                                  [idx]: nextId,
+                                })
+                              }
+                            />
+                          </td>
+                        </tr>
+                      );
+                    })}
                 </tbody>
               </table>
             </div>

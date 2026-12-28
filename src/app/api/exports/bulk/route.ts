@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { logAuditEvent, requireApiRole } from "@/lib/auth/guards";
 import { createClient } from "@/lib/supabase/server";
-import { buildBulkPatientsZip } from "@/lib/pdf";
+import { buildBulkPatientsZip, type ZipPasswordMode } from "@/lib/pdf";
 import { loadExportContext } from "@/lib/pdf/export-loader";
 import {
   normalizePatientWithExams,
@@ -39,6 +39,15 @@ export async function POST(request: Request) {
     const includePending =
       ctx.profile.role === "admin" && body.includePending === true;
 
+    const rawMode = String(body.passwordMode ?? "none") as ZipPasswordMode;
+    const passwordMode: ZipPasswordMode = ["none", "hmo", "birthdate", "custom"].includes(
+      rawMode
+    )
+      ? rawMode
+      : "none";
+    const customPassword =
+      typeof body.customPassword === "string" ? body.customPassword : null;
+
     const supabase = await createClient();
     const { data, error } = await supabase
       .from("patients")
@@ -50,9 +59,8 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: error.message }, { status: 500 });
     }
 
-    const patients = (data as PatientWithExams[] | null)?.map(
-      normalizePatientWithExams
-    ) ?? [];
+    const patients =
+      (data as PatientWithExams[] | null)?.map(normalizePatientWithExams) ?? [];
 
     if (patients.length === 0) {
       return NextResponse.json(
@@ -90,10 +98,12 @@ export async function POST(request: Request) {
     const bundles = await Promise.all(
       exportable.map((p) => loader.buildBundleInput(p))
     );
-    const { filename, buffer, patientCount } = await buildBulkPatientsZip(
-      bundles,
-      String(body.archiveName ?? "MEDICAL_RESULTS_BULK_EXPORT")
-    );
+    const { filename, buffer, patientCount, isEncrypted } =
+      await buildBulkPatientsZip(
+        bundles,
+        String(body.archiveName ?? "MEDICAL_RESULTS_BULK_EXPORT"),
+        { mode: passwordMode, customPassword }
+      );
 
     await logAuditEvent(ctx, {
       action: "zip_download_bulk",
@@ -104,6 +114,8 @@ export async function POST(request: Request) {
         patient_count: patientCount,
         patient_ids: exportable.map((p) => p.id),
         include_pending_override: includePending,
+        encrypted: isEncrypted,
+        password_mode: passwordMode,
       },
     });
 
@@ -113,6 +125,7 @@ export async function POST(request: Request) {
         "Content-Type": "application/zip",
         "Content-Disposition": `attachment; filename="${filename}"`,
         "Content-Length": String(buffer.length),
+        "X-Zip-Protected": isEncrypted ? "true" : "false",
         "Cache-Control": "private, no-store",
       },
     });

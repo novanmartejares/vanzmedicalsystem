@@ -4,11 +4,14 @@ import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  CheckSquare,
   ClipboardCheck,
+  ExternalLink,
   Flag,
   RefreshCw,
   Search,
   ShieldCheck,
+  Sparkles,
   Unlock,
 } from "lucide-react";
 import type {
@@ -28,6 +31,26 @@ interface QcQueueItem {
   patient: Patient;
 }
 
+function isNormalExam(item: QcQueueItem): boolean {
+  const r = item.record;
+  if (item.examKind === "xray") {
+    const imp = String(r.impression ?? "").toLowerCase();
+    return Number(r.finding_code) === 1 || /unremarkable|normal chest|essentially normal/.test(imp);
+  }
+  if (item.examKind === "mer") {
+    const diags = Array.isArray(r.diagnoses) ? (r.diagnoses as string[]) : [];
+    const recos = Array.isArray(r.recommendations) ? (r.recommendations as string[]) : [];
+    const hasNormalDiag =
+      diags.length === 1 && /essentially normal/i.test(diags[0] ?? "");
+    const hasFitReco =
+      recos.length === 0 || recos.every((x) => /physically fit/i.test(x ?? ""));
+    return hasNormalDiag && hasFitReco;
+  }
+  // APE Lab: normal if no remarks flagging abnormality
+  const remarks = String(r.lab_remarks ?? "").trim().toLowerCase();
+  return !remarks || /normal|within reference|unremarkable/.test(remarks);
+}
+
 export function DoctorQcClient({
   userRole,
   doctor,
@@ -37,6 +60,9 @@ export function DoctorQcClient({
 }) {
   const [statusTab, setStatusTab] = useState<string>("pending_qc");
   const [examFilter, setExamFilter] = useState<string>("");
+  const [normalOnly, setNormalOnly] = useState(false);
+  const [selectedBulkKeys, setSelectedBulkKeys] = useState<Set<string>>(new Set());
+  const [bulkApproving, setBulkApproving] = useState(false);
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [items, setItems] = useState<QcQueueItem[]>([]);
@@ -109,8 +135,92 @@ export function DoctorQcClient({
       });
   }, []);
 
+  const visibleItems = normalOnly ? items.filter(isNormalExam) : items;
+
   const selectedItem =
-    items.find((i) => `${i.examKind}:${String(i.record.id)}` === selectedKey) ?? null;
+    visibleItems.find((i) => `${i.examKind}:${String(i.record.id)}` === selectedKey) ??
+    items.find((i) => `${i.examKind}:${String(i.record.id)}` === selectedKey) ??
+    null;
+
+  function toggleBulkKey(key: string) {
+    setSelectedBulkKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
+  function toggleSelectAllVisiblePending() {
+    const pendingVisible = visibleItems.filter(
+      (i) => i.record.qc_status === "pending_qc"
+    );
+    const keys = pendingVisible.map((i) => `${i.examKind}:${String(i.record.id)}`);
+    const allSelected = keys.length > 0 && keys.every((k) => selectedBulkKeys.has(k));
+    setSelectedBulkKeys((prev) => {
+      const next = new Set(prev);
+      for (const k of keys) {
+        if (allSelected) next.delete(k);
+        else next.add(k);
+      }
+      return next;
+    });
+  }
+
+  async function handleBulkApprove() {
+    const chosenItems = visibleItems.filter(
+      (i) =>
+        i.record.qc_status === "pending_qc" &&
+        selectedBulkKeys.has(`${i.examKind}:${String(i.record.id)}`)
+    );
+    if (chosenItems.length === 0) return;
+
+    if (
+      !confirm(
+        `Approve QC and attach your signature to ${chosenItems.length} selected pending exam record(s)?`
+      )
+    ) {
+      return;
+    }
+
+    setBulkApproving(true);
+    setFeedback(null);
+    try {
+      // Group by examKind (usually 1 specialty for Doctors; may span multiple for Admin)
+      const byKind = new Map<ExamKind, string[]>();
+      for (const item of chosenItems) {
+        const list = byKind.get(item.examKind) ?? [];
+        list.push(String(item.record.id));
+        byKind.set(item.examKind, list);
+      }
+
+      let totalApproved = 0;
+      for (const [examKind, recordIds] of byKind.entries()) {
+        const res = await fetch("/api/qc/bulk-approve", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ examKind, recordIds }),
+        });
+        const json = await res.json();
+        if (!res.ok) throw new Error(json.error || "Bulk QC approval failed");
+        totalApproved += Number(json.approvedCount ?? 0);
+      }
+
+      setSelectedBulkKeys(new Set());
+      setFeedback({
+        type: "ok",
+        text: `Bulk QC approved ${totalApproved} exam record(s) and stamped with your signatory profile!`,
+      });
+      await loadQueue();
+    } catch (err) {
+      setFeedback({
+        type: "err",
+        text: err instanceof Error ? err.message : "Bulk QC approval failed",
+      });
+    } finally {
+      setBulkApproving(false);
+    }
+  }
 
   function handleSelect(item: QcQueueItem) {
     setSelectedKey(`${item.examKind}:${String(item.record.id)}`);
@@ -261,6 +371,23 @@ export function DoctorQcClient({
               <option value="xray">Chest X-Ray Only</option>
             </select>
           )}
+          {statusTab === "pending_qc" && (
+            <button
+              type="button"
+              onClick={() => {
+                setNormalOnly((v) => !v);
+                setSelectedBulkKeys(new Set());
+              }}
+              className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                normalOnly
+                  ? "bg-teal-600 text-white"
+                  : "border border-teal-200 bg-teal-50 text-teal-800 hover:bg-teal-100"
+              }`}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              Normal Findings Only
+            </button>
+          )}
           <div className="relative">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
             <input
@@ -283,43 +410,92 @@ export function DoctorQcClient({
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Left Queue List */}
         <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xs lg:col-span-4">
-          <div className="border-b border-slate-200 bg-slate-50 px-4 py-3 text-xs font-bold uppercase tracking-wider text-slate-600">
-            Queue ({items.length})
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-3">
+            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-600">
+              {statusTab === "pending_qc" && visibleItems.length > 0 && (
+                <input
+                  type="checkbox"
+                  onChange={toggleSelectAllVisiblePending}
+                  checked={
+                    visibleItems.some((i) => i.record.qc_status === "pending_qc") &&
+                    visibleItems
+                      .filter((i) => i.record.qc_status === "pending_qc")
+                      .every((i) =>
+                        selectedBulkKeys.has(`${i.examKind}:${String(i.record.id)}`)
+                      )
+                  }
+                  title="Select all visible pending records"
+                  className="rounded border-slate-300"
+                />
+              )}
+              <span>Queue ({visibleItems.length})</span>
+            </div>
+            {statusTab === "pending_qc" && selectedBulkKeys.size > 0 && (
+              <button
+                type="button"
+                disabled={bulkApproving}
+                onClick={handleBulkApprove}
+                className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+              >
+                <CheckSquare className="h-3 w-3" />
+                {bulkApproving
+                  ? "Approving..."
+                  : `Bulk Approve (${selectedBulkKeys.size})`}
+              </button>
+            )}
           </div>
           <div className="max-h-[640px] divide-y divide-slate-100 overflow-y-auto">
-            {items.length === 0 ? (
+            {visibleItems.length === 0 ? (
               <div className="p-8 text-center text-sm text-slate-500">
                 <ClipboardCheck className="mx-auto mb-2 h-8 w-8 text-slate-300" />
                 No exam records in this queue.
               </div>
             ) : (
-              items.map((item) => {
+              visibleItems.map((item) => {
                 const key = `${item.examKind}:${String(item.record.id)}`;
                 const active = key === selectedKey;
+                const canBulkSelect = item.record.qc_status === "pending_qc";
                 return (
-                  <button
+                  <div
                     key={key}
-                    onClick={() => handleSelect(item)}
-                    className={`w-full px-4 py-3 text-left transition-colors ${
+                    className={`flex items-start gap-2.5 px-3 py-3 transition-colors ${
                       active ? "bg-teal-50/90" : "hover:bg-slate-50"
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-sm font-semibold text-slate-900">
-                        {item.patient.employee_name}
-                      </span>
-                      <span className="shrink-0 rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-slate-700">
-                        {item.examKind}
-                      </span>
-                    </div>
-                    <div className="mt-1 flex items-center justify-between text-xs text-slate-500">
-                      <span className="truncate">{item.patient.company || "—"}</span>
-                      <ExamStatusBadge
-                        status={item.record.qc_status as "pending_qc" | "qc_approved" | "flagged"}
-                        compact
+                    {canBulkSelect && (
+                      <input
+                        type="checkbox"
+                        checked={selectedBulkKeys.has(key)}
+                        onChange={() => toggleBulkKey(key)}
+                        className="mt-1 rounded border-slate-300"
                       />
-                    </div>
-                  </button>
+                    )}
+                    <button
+                      onClick={() => handleSelect(item)}
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate text-sm font-semibold text-slate-900">
+                          {item.patient.employee_name}
+                        </span>
+                        <span className="shrink-0 rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-slate-700">
+                          {item.examKind}
+                        </span>
+                      </div>
+                      <div className="mt-1 flex items-center justify-between text-xs text-slate-500">
+                        <span className="truncate">{item.patient.company || "—"}</span>
+                        <ExamStatusBadge
+                          status={
+                            item.record.qc_status as
+                              | "pending_qc"
+                              | "qc_approved"
+                              | "flagged"
+                          }
+                          compact
+                        />
+                      </div>
+                    </button>
+                  </div>
                 );
               })
             )}
@@ -694,6 +870,16 @@ export function DoctorQcClient({
                     <Flag className="h-4 w-4" />
                     Flag for Revision
                   </button>
+
+                  <a
+                    href={`/api/preview/pdf/${selectedItem.patient.id}/${selectedItem.examKind}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    <ExternalLink className="h-4 w-4" />
+                    Preview PDF
+                  </a>
 
                   {userRole === "admin" && selectedItem.record.qc_status === "qc_approved" && (
                     <button

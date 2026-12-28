@@ -1,9 +1,13 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import {
   Building2,
+  CheckCircle2,
+  FileSpreadsheet,
   History,
+  Layers,
   ListChecks,
   Plus,
   Save,
@@ -11,9 +15,40 @@ import {
   Upload,
 } from "lucide-react";
 import type { AuditLog, ClinicSettings, ReferenceLookup } from "@/types/database";
+import { triggerBrowserDownload } from "@/lib/utils";
+
+interface BatchWithProgress {
+  id: string;
+  company_name: string;
+  company_email: string | null;
+  exam_period: string | null;
+  source_filename: string | null;
+  total_patients: number;
+  is_active: boolean;
+  created_at: string;
+  actual_patients: number;
+  ape_uploaded: number;
+  ape_approved: number;
+  mer_uploaded: number;
+  mer_approved: number;
+  xray_uploaded: number;
+  xray_approved: number;
+  ready_for_release: number;
+  flagged_count: number;
+}
+
+function pct(part: number, whole: number): number {
+  if (!whole || whole <= 0) return 0;
+  return Math.min(100, Math.round((part / whole) * 100));
+}
 
 export function SettingsManagerClient() {
-  const [tab, setTab] = useState<"clinic" | "lookups" | "audit">("clinic");
+  const searchParams = useSearchParams();
+  const initialTab = searchParams.get("tab") === "batches" ? "batches" : "clinic";
+
+  const [tab, setTab] = useState<"clinic" | "batches" | "lookups" | "audit">(
+    initialTab
+  );
   const [settings, setSettings] = useState<Partial<ClinicSettings>>({
     clinic_name: "",
     clinic_address: "",
@@ -21,6 +56,9 @@ export function SettingsManagerClient() {
     clinic_email: "",
     default_peme_disclaimer: "",
   });
+  const [batches, setBatches] = useState<BatchWithProgress[]>([]);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameText, setRenameText] = useState("");
   const [lookups, setLookups] = useState<ReferenceLookup[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [lookupCat, setLookupCat] = useState<string>("normal_value");
@@ -37,12 +75,20 @@ export function SettingsManagerClient() {
   const [error, setError] = useState<string | null>(null);
 
   async function loadAll() {
-    const res = await fetch("/api/settings");
-    if (!res.ok) return;
-    const json = await res.json();
-    if (json.settings) setSettings(json.settings);
-    setLookups(json.lookups ?? []);
-    setAuditLogs(json.auditLogs ?? []);
+    const [sRes, bRes] = await Promise.all([
+      fetch("/api/settings"),
+      fetch("/api/batches?withProgress=true"),
+    ]);
+    if (sRes.ok) {
+      const json = await sRes.json();
+      if (json.settings) setSettings(json.settings);
+      setLookups(json.lookups ?? []);
+      setAuditLogs(json.auditLogs ?? []);
+    }
+    if (bRes.ok) {
+      const bj = await bRes.json();
+      setBatches(bj.batches ?? []);
+    }
   }
 
   useEffect(() => {
@@ -84,6 +130,65 @@ export function SettingsManagerClient() {
     }
     setSettings(json.settings);
     setNotice("Clinic logo uploaded.");
+  }
+
+  async function handleSetActiveBatch(id: string) {
+    setError(null);
+    const res = await fetch(`/api/batches/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ is_active: true }),
+    });
+    if (res.ok) {
+      setNotice("Active batch updated.");
+      await loadAll();
+    }
+  }
+
+  async function handleRenameBatch(id: string) {
+    if (!renameText.trim()) return;
+    setError(null);
+    const res = await fetch(`/api/batches/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ company_name: renameText.trim() }),
+    });
+    if (res.ok) {
+      setRenamingId(null);
+      setNotice("Batch renamed.");
+      await loadAll();
+    }
+  }
+
+  async function handleDeleteBatch(b: BatchWithProgress) {
+    if (
+      !confirm(
+        `PERMANENTLY delete batch "${b.company_name}" and ALL ${b.actual_patients} patients and exam records inside it? This cannot be undone.`
+      )
+    ) {
+      return;
+    }
+    setError(null);
+    const res = await fetch(`/api/batches/${b.id}`, { method: "DELETE" });
+    if (!res.ok) {
+      const j = await res.json().catch(() => ({}));
+      setError(j.error || "Failed to delete batch");
+      return;
+    }
+    setNotice(`Deleted batch "${b.company_name}".`);
+    await loadAll();
+  }
+
+  async function handleExportBatchSummary(b: BatchWithProgress) {
+    const res = await fetch(`/api/exports/summary?batchId=${encodeURIComponent(b.id)}`);
+    if (!res.ok) {
+      setError("Failed to export batch summary.");
+      return;
+    }
+    const blob = await res.blob();
+    const disp = res.headers.get("Content-Disposition") ?? "";
+    const match = disp.match(/filename="([^"]+)"/);
+    triggerBrowserDownload(blob, match?.[1] ?? `${b.company_name}_SUMMARY.xlsx`);
   }
 
   async function handleAddLookup(e: React.FormEvent) {
@@ -128,14 +233,14 @@ export function SettingsManagerClient() {
     <div className="space-y-6">
       <div>
         <h1 className="text-2xl font-bold tracking-tight text-[#0F2942]">
-          Clinic Settings, Reference Lookups & Audit Logs
+          Clinic Settings, Batches, Reference Lookups & Audit Logs
         </h1>
         <p className="mt-1 text-sm text-slate-500">
-          Configure PDF clinic letterhead details, maintain clinical presets (
-          <code className="font-mono">NORMAL VALUE</code>,{" "}
+          Manage corporate compliance batches, PDF clinic letterhead details, clinical
+          presets (<code className="font-mono">NORMAL VALUE</code>,{" "}
           <code className="font-mono">CHEST PA</code>,{" "}
-          <code className="font-mono">Diags and Recos</code>), and inspect audit &
-          ZIP download logs.
+          <code className="font-mono">Diags and Recos</code>), and audit & ZIP release
+          logs.
         </p>
       </div>
 
@@ -151,6 +256,17 @@ export function SettingsManagerClient() {
         >
           <Building2 className="h-4 w-4" />
           Clinic Profile & Logo
+        </button>
+        <button
+          onClick={() => setTab("batches")}
+          className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold ${
+            tab === "batches"
+              ? "bg-[#0F2942] text-white"
+              : "border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+          }`}
+        >
+          <Layers className="h-4 w-4" />
+          Batches & Progress ({batches.length})
         </button>
         <button
           onClick={() => setTab("lookups")}
@@ -285,6 +401,163 @@ export function SettingsManagerClient() {
         </form>
       )}
 
+      {tab === "batches" && (
+        <div className="space-y-4">
+          {batches.length === 0 ? (
+            <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-500">
+              No compliance batches uploaded yet.
+            </div>
+          ) : (
+            batches.map((b) => {
+              const total = Number(b.actual_patients || b.total_patients || 0);
+              const bars = [
+                {
+                  label: "APE Lab",
+                  done: Number(b.ape_uploaded),
+                  approved: Number(b.ape_approved),
+                  color: "bg-sky-500",
+                },
+                {
+                  label: "MER",
+                  done: Number(b.mer_uploaded),
+                  approved: Number(b.mer_approved),
+                  color: "bg-indigo-500",
+                },
+                {
+                  label: "Chest X-Ray",
+                  done: Number(b.xray_uploaded),
+                  approved: Number(b.xray_approved),
+                  color: "bg-teal-500",
+                },
+                {
+                  label: "Ready for ZIP",
+                  done: Number(b.ready_for_release),
+                  approved: Number(b.ready_for_release),
+                  color: "bg-emerald-500",
+                },
+              ];
+
+              return (
+                <div
+                  key={b.id}
+                  className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      {renamingId === b.id ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            value={renameText}
+                            onChange={(e) => setRenameText(e.target.value)}
+                            className="w-80 rounded-lg border border-teal-500 px-3 py-1 text-sm font-semibold"
+                          />
+                          <button
+                            onClick={() => handleRenameBatch(b.id)}
+                            className="rounded-lg bg-teal-600 px-3 py-1 text-xs font-semibold text-white"
+                          >
+                            Save
+                          </button>
+                          <button
+                            onClick={() => setRenamingId(null)}
+                            className="rounded-lg border border-slate-300 px-3 py-1 text-xs font-medium text-slate-600"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-base font-bold text-[#0F2942]">
+                            {b.company_name}
+                          </h3>
+                          {b.is_active && (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-teal-50 px-2.5 py-0.5 text-[11px] font-semibold text-teal-700 ring-1 ring-teal-200">
+                              <CheckCircle2 className="h-3 w-3" /> Active Batch
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      <div className="mt-1 text-xs text-slate-500">
+                        <strong>{total.toLocaleString()}</strong> patients •{" "}
+                        {b.exam_period || "No period"} • Source:{" "}
+                        <span className="font-mono">{b.source_filename || "—"}</span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {!b.is_active && (
+                        <button
+                          onClick={() => handleSetActiveBatch(b.id)}
+                          className="rounded-lg border border-teal-200 bg-teal-50 px-3 py-1.5 text-xs font-semibold text-teal-800 hover:bg-teal-100"
+                        >
+                          Set Active
+                        </button>
+                      )}
+                      <button
+                        onClick={() => {
+                          setRenamingId(b.id);
+                          setRenameText(b.company_name);
+                        }}
+                        className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        Rename
+                      </button>
+                      <button
+                        onClick={() => handleExportBatchSummary(b)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        <FileSpreadsheet className="h-3.5 w-3.5 text-teal-600" />
+                        Summary .xlsx
+                      </button>
+                      <button
+                        onClick={() => handleDeleteBatch(b)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Per-exam progress bars */}
+                  <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    {bars.map((bar) => {
+                      const percent = pct(bar.done, total);
+                      return (
+                        <div
+                          key={bar.label}
+                          className="rounded-xl border border-slate-100 bg-slate-50 p-3"
+                        >
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-semibold text-slate-700">
+                              {bar.label}
+                            </span>
+                            <span className="font-mono font-bold text-[#0F2942]">
+                              {percent}%
+                            </span>
+                          </div>
+                          <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                            <div
+                              className={`h-full rounded-full ${bar.color}`}
+                              style={{ width: `${percent}%` }}
+                            />
+                          </div>
+                          <div className="mt-1.5 text-[11px] text-slate-500">
+                            {bar.done.toLocaleString()} / {total.toLocaleString()}
+                            {bar.label !== "Ready for ZIP"
+                              ? ` (${bar.approved} QC approved)`
+                              : " fully approved"}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
+
       {tab === "lookups" && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4">
@@ -318,7 +591,6 @@ export function SettingsManagerClient() {
             />
           </div>
 
-          {/* Add Lookup Inline Form */}
           <form
             onSubmit={handleAddLookup}
             className="grid grid-cols-1 gap-2 rounded-2xl border border-slate-200 bg-white p-4 sm:grid-cols-12"
@@ -425,7 +697,8 @@ export function SettingsManagerClient() {
                           className={`inline-flex rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold ${
                             log.action.startsWith("zip_download")
                               ? "bg-teal-50 text-teal-700"
-                              : log.action === "qc_approved"
+                              : log.action.includes("qc_approved") ||
+                                log.action === "qc_bulk_approved"
                               ? "bg-emerald-50 text-emerald-700"
                               : log.action === "qc_flagged"
                               ? "bg-rose-50 text-rose-700"

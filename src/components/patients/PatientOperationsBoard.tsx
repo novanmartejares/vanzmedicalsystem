@@ -13,9 +13,12 @@ import {
   FileSpreadsheet,
   Flag,
   FolderArchive,
+  Layers,
   Loader2,
+  Lock,
   RefreshCw,
   Search,
+  Sparkles,
   Trash2,
   Upload,
   Users,
@@ -110,8 +113,15 @@ export function PatientOperationsBoard({
   const [error, setError] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [adminIncludePending, setAdminIncludePending] = useState(false);
+  const [zipPasswordMode, setZipPasswordMode] = useState<
+    "none" | "hmo" | "birthdate" | "custom"
+  >("none");
+  const [zipCustomPassword, setZipCustomPassword] = useState("");
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [bulkDownloading, setBulkDownloading] = useState(false);
+  const [exportingSummary, setExportingSummary] = useState(false);
+  const [syncingMers, setSyncingMers] = useState(false);
+  const [infoBanner, setInfoBanner] = useState<string | null>(null);
 
   const [editing, setEditing] = useState<{
     patient: NormalizedPatientRow;
@@ -221,8 +231,15 @@ export function PatientOperationsBoard({
     setDownloadingId(patient.id);
     setError(null);
     try {
-      const query =
-        userRole === "admin" && adminIncludePending ? "?includePending=true" : "";
+      const qs = new URLSearchParams();
+      if (userRole === "admin" && adminIncludePending) qs.set("includePending", "true");
+      if (zipPasswordMode !== "none") {
+        qs.set("passwordMode", zipPasswordMode);
+        if (zipPasswordMode === "custom" && zipCustomPassword.trim()) {
+          qs.set("customPassword", zipCustomPassword.trim());
+        }
+      }
+      const query = qs.toString() ? `?${qs.toString()}` : "";
       const res = await fetch(`/api/exports/patient/${patient.id}${query}`);
       if (!res.ok) {
         const errJson = await res.json().catch(() => ({}));
@@ -251,6 +268,9 @@ export function PatientOperationsBoard({
           patientIds: [...selectedIds],
           includePending: userRole === "admin" && adminIncludePending,
           archiveName: activeBatch?.company_name ?? "MEDICAL_RESULTS",
+          passwordMode: zipPasswordMode,
+          customPassword:
+            zipPasswordMode === "custom" ? zipCustomPassword.trim() : null,
         }),
       });
       if (!res.ok) {
@@ -265,6 +285,60 @@ export function PatientOperationsBoard({
       setError(err instanceof Error ? err.message : "Bulk ZIP export failed");
     } finally {
       setBulkDownloading(false);
+    }
+  }
+
+  async function handleExportSummaryXlsx() {
+    if (!selectedBatchId) return;
+    setExportingSummary(true);
+    setError(null);
+    try {
+      const res = await fetch(
+        `/api/exports/summary?batchId=${encodeURIComponent(selectedBatchId)}`
+      );
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        throw new Error(errJson.error || "Summary Excel export failed");
+      }
+      const blob = await res.blob();
+      const disp = res.headers.get("Content-Disposition") ?? "";
+      const match = disp.match(/filename="([^"]+)"/);
+      triggerBrowserDownload(blob, match?.[1] ?? "CORPORATE_SUMMARY.xlsx");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Summary export failed");
+    } finally {
+      setExportingSummary(false);
+    }
+  }
+
+  async function handleSyncBatchMers() {
+    if (!selectedBatchId) return;
+    if (
+      !confirm(
+        "Auto-fill Chest X-Ray & APE Lab summary fields into all unapproved MER records in this batch? (QC-approved MERs are never overwritten.)"
+      )
+    ) {
+      return;
+    }
+    setSyncingMers(true);
+    setError(null);
+    setInfoBanner(null);
+    try {
+      const res = await fetch("/api/patients/sync-mer", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ batchId: selectedBatchId }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "MER sync failed");
+      setInfoBanner(
+        `Synced ${json.syncedCount} MER record(s) from uploaded X-Ray & APE results (${json.skippedLockedCount} QC-approved record(s) untouched).`
+      );
+      loadPatients();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "MER sync failed");
+    } finally {
+      setSyncingMers(false);
     }
   }
 
@@ -355,6 +429,39 @@ export function PatientOperationsBoard({
                 </option>
               ))}
             </select>
+          )}
+          {selectedBatchId && (
+            <>
+              <button
+                type="button"
+                disabled={exportingSummary}
+                onClick={handleExportSummaryXlsx}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                title="Download Corporate Summary & Updated Compliance Excel (.xlsx)"
+              >
+                <FileSpreadsheet className="h-4 w-4 text-teal-600" />
+                {exportingSummary ? "Exporting..." : "Summary (.xlsx)"}
+              </button>
+              <button
+                type="button"
+                disabled={syncingMers}
+                onClick={handleSyncBatchMers}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                title="Auto-fill MER X-Ray & Lab summaries from uploaded X-Ray/APE results"
+              >
+                <Sparkles className="h-4 w-4 text-amber-500" />
+                {syncingMers ? "Syncing..." : "Sync MERs"}
+              </button>
+            </>
+          )}
+          {userRole === "admin" && (
+            <Link
+              href="/settings?tab=batches"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Layers className="h-4 w-4 text-slate-500" />
+              Batches
+            </Link>
           )}
           <Link
             href="/uploads"
@@ -539,6 +646,12 @@ export function PatientOperationsBoard({
         </div>
       )}
 
+      {infoBanner && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
+          {infoBanner}
+        </div>
+      )}
+
       {error && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
           {error}
@@ -628,6 +741,36 @@ export function PatientOperationsBoard({
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
+            {/* RA 10173 Optional ZIP Password Protection */}
+            <div className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1">
+              <Lock className="h-3.5 w-3.5 text-teal-600" />
+              <span className="font-medium text-slate-600">ZIP Privacy:</span>
+              <select
+                value={zipPasswordMode}
+                onChange={(e) =>
+                  setZipPasswordMode(
+                    e.target.value as "none" | "hmo" | "birthdate" | "custom"
+                  )
+                }
+                className="bg-transparent font-semibold text-slate-800 focus:outline-none"
+                title="Optional password protection for downloaded ZIP files (RA 10173)"
+              >
+                <option value="none">No Password</option>
+                <option value="hmo">Lock w/ HMO No.</option>
+                <option value="birthdate">Lock w/ Birth Date</option>
+                <option value="custom">Custom Password</option>
+              </select>
+              {zipPasswordMode === "custom" && (
+                <input
+                  type="text"
+                  value={zipCustomPassword}
+                  onChange={(e) => setZipCustomPassword(e.target.value)}
+                  placeholder="Enter password"
+                  className="w-28 rounded border border-slate-300 px-1.5 py-0.5 text-xs"
+                />
+              )}
+            </div>
+
             {userRole === "admin" && (
               <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-slate-700">
                 <input

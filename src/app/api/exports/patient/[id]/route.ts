@@ -1,7 +1,10 @@
 import { NextResponse } from "next/server";
 import { logAuditEvent, requireApiRole } from "@/lib/auth/guards";
 import { createClient } from "@/lib/supabase/server";
-import { buildSinglePatientZip } from "@/lib/pdf";
+import {
+  buildSinglePatientZip,
+  type ZipPasswordMode,
+} from "@/lib/pdf";
 import { loadExportContext } from "@/lib/pdf/export-loader";
 import {
   normalizePatientWithExams,
@@ -24,6 +27,14 @@ export async function GET(
     // Admin-only override to include pending exams; NEVER honored for encoders
     const includePending =
       ctx.profile.role === "admin" && searchParams.get("includePending") === "true";
+
+    const rawMode = (searchParams.get("passwordMode") ?? "none") as ZipPasswordMode;
+    const passwordMode: ZipPasswordMode = ["none", "hmo", "birthdate", "custom"].includes(
+      rawMode
+    )
+      ? rawMode
+      : "none";
+    const customPassword = searchParams.get("customPassword") ?? null;
 
     const supabase = await createClient();
     const { data, error } = await supabase
@@ -67,7 +78,11 @@ export async function GET(
 
     const loader = await loadExportContext();
     const bundleInput = await loader.buildBundleInput(patient);
-    const { filename, buffer, includedFiles } = await buildSinglePatientZip(bundleInput);
+    const { filename, buffer, includedFiles, isEncrypted, passwordHint } =
+      await buildSinglePatientZip(bundleInput, {
+        mode: passwordMode,
+        customPassword,
+      });
 
     await logAuditEvent(ctx, {
       action: "zip_download_single",
@@ -78,6 +93,8 @@ export async function GET(
         filename,
         included_files: includedFiles,
         include_pending_override: includePending,
+        encrypted: isEncrypted,
+        password_mode: passwordMode,
       },
     });
 
@@ -87,6 +104,8 @@ export async function GET(
         "Content-Type": "application/zip",
         "Content-Disposition": `attachment; filename="${filename}"`,
         "Content-Length": String(buffer.length),
+        "X-Zip-Protected": isEncrypted ? "true" : "false",
+        "X-Zip-Password-Hint": passwordHint,
         "Cache-Control": "private, no-store",
       },
     });

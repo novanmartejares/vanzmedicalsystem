@@ -7,6 +7,7 @@ import {
   Activity,
   ClipboardCheck,
   FileSpreadsheet,
+  KeyRound,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -19,6 +20,7 @@ import {
 } from "lucide-react";
 import type { Doctor, Profile, UserRole } from "@/types/database";
 import { cn, formatRoleLabel, formatSpecialtyLabel } from "@/lib/utils";
+import { ChangePasswordModal } from "./ChangePasswordModal";
 
 interface NavItem {
   href: string;
@@ -85,6 +87,7 @@ export function AppShell({
   const router = useRouter();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [showChangePw, setShowChangePw] = useState(false);
 
   const visibleNav = NAV_ITEMS.filter((item) => item.roles.includes(profile.role));
 
@@ -171,12 +174,22 @@ export function AppShell({
         })}
       </nav>
 
-      {/* Footer / Logout */}
-      <div className="border-t border-white/10 p-3">
+      {/* Footer / Change Password & Logout */}
+      <div className="space-y-1 border-t border-white/10 p-3">
+        <button
+          onClick={() => {
+            setMobileOpen(false);
+            setShowChangePw(true);
+          }}
+          className="flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium text-slate-300 transition-colors hover:bg-white/10 hover:text-white"
+        >
+          <KeyRound className="h-4 w-4 text-slate-400" />
+          <span>Change Password</span>
+        </button>
         <button
           onClick={handleLogout}
           disabled={loggingOut}
-          className="flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium text-slate-300 transition-colors hover:bg-rose-500/15 hover:text-rose-200 disabled:opacity-50"
+          className="flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium text-slate-300 transition-colors hover:bg-rose-500/15 hover:text-rose-200 disabled:opacity-50"
         >
           <LogOut className="h-4 w-4" />
           <span>{loggingOut ? "Signing out..." : "Sign Out"}</span>
@@ -224,6 +237,10 @@ export function AppShell({
           {children}
         </main>
       </div>
+
+      {showChangePw && (
+        <ChangePasswordModal onClose={() => setShowChangePw(false)} />
+      )}
     </div>
   );
 }
