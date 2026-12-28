@@ -15,7 +15,7 @@ export async function proxy(request: NextRequest) {
 
   const { pathname } = request.nextUrl;
 
-  // Allow static assets, Next internals, and API health routes to pass through
+  // Allow static assets and Next internals through immediately
   if (
     pathname.startsWith("/_next") ||
     pathname.startsWith("/favicon") ||
@@ -52,17 +52,17 @@ export async function proxy(request: NextRequest) {
     }
   );
 
-  // Refresh auth session securely via getUser()
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  // Local asymmetric JWT verification via cached JWKS (0ms remote Auth hop when token is valid;
+  // automatically refreshes expired access tokens via refresh token)
+  const { data: claimsData } = await supabase.auth.getClaims();
+  const hasValidSession = Boolean(claimsData?.claims?.sub);
 
   const isPublic = PUBLIC_PATHS.some(
     (p) => pathname === p || pathname.startsWith(`${p}/`)
   );
   const isApi = pathname.startsWith("/api/");
 
-  if (!user && !isPublic && !isApi && pathname !== "/") {
+  if (!hasValidSession && !isPublic && !isApi && pathname !== "/") {
     const loginUrl = request.nextUrl.clone();
     loginUrl.pathname = "/login";
     loginUrl.searchParams.set("next", pathname);

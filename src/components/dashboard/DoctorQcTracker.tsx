@@ -9,18 +9,11 @@ export function DoctorQcTracker() {
   const [recentQc, setRecentQc] = useState<AuditLog[]>([]);
 
   useEffect(() => {
-    fetch("/api/settings")
+    fetch("/api/audit/recent")
       .then((r) => (r.ok ? r.json() : null))
       .then((j) => {
-        if (Array.isArray(j?.auditLogs)) {
-          const filtered = (j.auditLogs as AuditLog[])
-            .filter((l) =>
-              ["qc_approved", "qc_flagged", "zip_download_single", "zip_download_bulk"].includes(
-                l.action
-              )
-            )
-            .slice(0, 6);
-          setRecentQc(filtered);
+        if (Array.isArray(j?.logs)) {
+          setRecentQc(j.logs as AuditLog[]);
         }
       });
   }, []);

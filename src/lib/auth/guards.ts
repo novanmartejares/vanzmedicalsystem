@@ -1,13 +1,15 @@
+import { cache } from "react";
 import { redirect } from "next/navigation";
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import type {
-  Doctor,
-  DoctorRoleType,
-  ExamKind,
-  Profile,
-  UserRole,
+import {
+  unwrapOne,
+  type Doctor,
+  type DoctorRoleType,
+  type ExamKind,
+  type Profile,
+  type UserRole,
 } from "@/types/database";
 
 export interface AuthContext {
@@ -55,48 +57,56 @@ export function canDoctorReviewExam(
 }
 
 /**
- * Loads the authenticated user's profile and (if doctor) linked doctor record.
- * Returns null if not signed in or inactive.
+ * Loads the authenticated user's profile and (if doctor) linked doctor record in ONE DB query.
+ * Deduplicated per server request via React.cache() so layout.tsx and page.tsx never double-query.
+ * Verifies the JWT signature locally via getClaims() to eliminate redundant remote Auth HTTP hops.
  */
-export async function getAuthContext(): Promise<AuthContext | null> {
+export const getAuthContext = cache(async (): Promise<AuthContext | null> => {
   const supabase = await createClient();
-  const {
-    data: { user },
-    error: userError,
-  } = await supabase.auth.getUser();
 
-  if (userError || !user) {
-    return null;
+  let userId: string | null = null;
+  let email: string | null = null;
+
+  const { data: claimsData, error: claimsError } = await supabase.auth.getClaims();
+  if (!claimsError && claimsData?.claims?.sub) {
+    userId = String(claimsData.claims.sub);
+    email = typeof claimsData.claims.email === "string" ? claimsData.claims.email : null;
+  } else {
+    // Fallback to Auth server verification if claims cannot be verified locally
+    const {
+      data: { user },
+      error: userError,
+    } = await supabase.auth.getUser();
+    if (userError || !user) return null;
+    userId = user.id;
+    email = user.email ?? null;
   }
 
-  const { data: profile, error: profileError } = await supabase
+  if (!userId) return null;
+
+  // Single joined query for profile + linked doctor record
+  const { data: profileRow, error: profileError } = await supabase
     .from("profiles")
-    .select("*")
-    .eq("id", user.id)
-    .single<Profile>();
+    .select("*, doctors(*)")
+    .eq("id", userId)
+    .single<Profile & { doctors?: Doctor | Doctor[] | null }>();
 
-  if (profileError || !profile || !profile.is_active) {
+  if (profileError || !profileRow || !profileRow.is_active) {
     return null;
   }
 
-  let doctor: Doctor | null = null;
-  if (profile.role === "doctor") {
-    const { data: doctorData } = await supabase
-      .from("doctors")
-      .select("*")
-      .eq("profile_id", user.id)
-      .eq("is_active", true)
-      .maybeSingle<Doctor>();
-    doctor = doctorData ?? null;
-  }
+  const { doctors: rawDoctor, ...profile } = profileRow;
+  const linkedDoctor = unwrapOne(rawDoctor);
+  const doctor =
+    profile.role === "doctor" && linkedDoctor?.is_active ? linkedDoctor : null;
 
   return {
-    userId: user.id,
-    email: user.email ?? profile.email,
+    userId,
+    email: email ?? profile.email,
     profile,
     doctor,
   };
-}
+});
 
 /**
  * Page / Server Component guard: ensures user is signed in and active.
@@ -125,7 +135,10 @@ export async function requireRole(allowedRoles: UserRole[]): Promise<AuthContext
  */
 export async function requireApiRole(
   allowedRoles: UserRole[]
-): Promise<{ ctx: AuthContext; errorResponse?: never } | { ctx?: never; errorResponse: NextResponse }> {
+): Promise<
+  | { ctx: AuthContext; errorResponse?: never }
+  | { ctx?: never; errorResponse: NextResponse }
+> {
   const ctx = await getAuthContext();
   if (!ctx) {
     return {

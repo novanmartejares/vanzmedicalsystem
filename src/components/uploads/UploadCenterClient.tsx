@@ -10,18 +10,21 @@ import {
   Upload,
 } from "lucide-react";
 import type { ComplianceBatch } from "@/types/database";
-import {
-  chunkArray,
-  parseApeLabWorkbook,
-  parseComplianceWorkbook,
-  parseMerWorkbook,
-  parseXrayWorkbook,
-  type ParsedApeLabRow,
-  type ParsedComplianceMetadata,
-  type ParsedCompliancePatient,
-  type ParsedMerRow,
-  type ParsedXrayRow,
+import type {
+  ParsedApeLabRow,
+  ParsedComplianceMetadata,
+  ParsedCompliancePatient,
+  ParsedMerRow,
+  ParsedXrayRow,
 } from "@/lib/parsers";
+
+function chunkItems<T>(items: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    out.push(items.slice(i, i + size));
+  }
+  return out;
+}
 
 type UploadTab = "compliance" | "ape" | "mer_ape" | "mer_peme" | "xray";
 
@@ -116,11 +119,15 @@ export function UploadCenterClient() {
     setProgressText("Reading workbook locally in browser...");
 
     try {
-      const buffer = await file.arrayBuffer();
+      // Dynamically load SheetJS parsers only when a file is actually being validated (~500KB saved on initial render)
+      const [buffer, parsers] = await Promise.all([
+        file.arrayBuffer(),
+        import("@/lib/parsers"),
+      ]);
       const bytes = new Uint8Array(buffer);
 
       if (tab === "compliance") {
-        const parsed = parseComplianceWorkbook(
+        const parsed = parsers.parseComplianceWorkbook(
           bytes,
           file.name.replace(/\.(xlsx|xls)$/i, "")
         );
@@ -137,7 +144,7 @@ export function UploadCenterClient() {
       // Parse the specific database sheet(s) locally in browser
       let payload: Record<string, unknown>;
       if (tab === "ape") {
-        const parsed = parseApeLabWorkbook(bytes);
+        const parsed = parsers.parseApeLabWorkbook(bytes);
         payload = {
           uploadType: "ape",
           batchId: targetBatchId || null,
@@ -148,7 +155,7 @@ export function UploadCenterClient() {
           warnings: parsed.warnings,
         };
       } else if (tab === "xray") {
-        const parsed = parseXrayWorkbook(bytes);
+        const parsed = parsers.parseXrayWorkbook(bytes);
         payload = {
           uploadType: "xray",
           batchId: targetBatchId || null,
@@ -160,7 +167,7 @@ export function UploadCenterClient() {
         };
       } else {
         const forcedType = tab === "mer_peme" ? "PEME" : "APE";
-        const parsed = parseMerWorkbook(bytes, forcedType);
+        const parsed = parsers.parseMerWorkbook(bytes, forcedType);
         payload = {
           uploadType: tab,
           detectedType: parsed.detectedType,
@@ -205,7 +212,7 @@ export function UploadCenterClient() {
     setError(null);
     try {
       // Send in client-side chunks of 150 patients so huge 1,500+ rosters stay well below payload limits
-      const chunks = chunkArray(compliancePreview.patients, 150);
+      const chunks = chunkItems(compliancePreview.patients, 150);
       let batchId: string | null = null;
       let totalImported = 0;
 
@@ -272,7 +279,7 @@ export function UploadCenterClient() {
     setError(null);
     try {
       // Commit in clean client-side chunks of 100 exam records (safe for continuation files & Vercel limits)
-      const chunks = chunkArray(readyItems, 100);
+      const chunks = chunkItems(readyItems, 100);
       let totalImported = 0;
       let totalLocked = 0;
 

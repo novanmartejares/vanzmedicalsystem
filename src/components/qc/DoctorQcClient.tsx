@@ -38,6 +38,7 @@ export function DoctorQcClient({
   const [statusTab, setStatusTab] = useState<string>("pending_qc");
   const [examFilter, setExamFilter] = useState<string>("");
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [items, setItems] = useState<QcQueueItem[]>([]);
   const [warning, setWarning] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -53,12 +54,17 @@ export function DoctorQcClient({
     null
   );
 
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(search.trim()), 250);
+    return () => clearTimeout(t);
+  }, [search]);
+
   const loadQueue = useCallback(async () => {
     setLoading(true);
     try {
       const params = new URLSearchParams({ status: statusTab });
       if (examFilter) params.set("examType", examFilter);
-      if (search.trim()) params.set("search", search.trim());
+      if (debouncedSearch) params.set("search", debouncedSearch);
 
       const res = await fetch(`/api/qc?${params.toString()}`);
       const json = await res.json();
@@ -89,7 +95,7 @@ export function DoctorQcClient({
     } finally {
       setLoading(false);
     }
-  }, [statusTab, examFilter, search, selectedKey]);
+  }, [statusTab, examFilter, debouncedSearch, selectedKey]);
 
   useEffect(() => {
     loadQueue();

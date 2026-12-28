@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
@@ -13,6 +13,7 @@ import {
   FileSpreadsheet,
   Flag,
   FolderArchive,
+  Loader2,
   RefreshCw,
   Search,
   Trash2,
@@ -24,6 +25,7 @@ import type {
   Doctor,
   ExamKind,
   NormalizedPatientRow,
+  QcStatus,
   ReferenceLookup,
   UserRole,
 } from "@/types/database";
@@ -46,6 +48,29 @@ interface Kpis {
   readyForRelease: number;
 }
 
+interface PatientSummaryItem {
+  id: string;
+  batch_id: string;
+  row_no: number | null;
+  employee_name: string;
+  company: string | null;
+  age: number | null;
+  gender: string | null;
+  hmo_no: string | null;
+  package_tests: string | null;
+  additional_tests: string | null;
+  compliance_status: string;
+  remarks: string | null;
+  ape: { id: string; qc_status: QcStatus; qc_notes: string | null } | null;
+  mer: { id: string; qc_status: QcStatus; qc_notes: string | null } | null;
+  xray: { id: string; qc_status: QcStatus; qc_notes: string | null } | null;
+  isReadyForRelease: boolean;
+  hasFlaggedExam: boolean;
+}
+
+// Module-level cache for doctors & lookups so opening the modal multiple times needs 0 extra requests
+let cachedModalMeta: { doctors: Doctor[]; lookups: ReferenceLookup[] } | null = null;
+
 export function PatientOperationsBoard({
   mode,
   userRole,
@@ -55,16 +80,15 @@ export function PatientOperationsBoard({
 }) {
   const [batches, setBatches] = useState<ComplianceBatch[]>([]);
   const [selectedBatchId, setSelectedBatchId] = useState<string>("");
-  const [patients, setPatients] = useState<NormalizedPatientRow[]>([]);
+  const [patients, setPatients] = useState<PatientSummaryItem[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
-  const [search, setSearch] = useState("");
+  const [searchInput, setSearchInput] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [companyFilter, setCompanyFilter] = useState("");
   const [companies, setCompanies] = useState<string[]>([]);
-  const [statusFilter, setStatusFilter] = useState<string>(
-    mode === "encoder" ? "all" : "all"
-  );
+  const [statusFilter, setStatusFilter] = useState<string>("all");
   const [kpis, setKpis] = useState<Kpis>({
     totalPatients: 0,
     apeUploaded: 0,
@@ -77,9 +101,12 @@ export function PatientOperationsBoard({
     readyForRelease: 0,
   });
 
-  const [doctors, setDoctors] = useState<Doctor[]>([]);
-  const [lookups, setLookups] = useState<ReferenceLookup[]>([]);
+  const [doctors, setDoctors] = useState<Doctor[]>(cachedModalMeta?.doctors ?? []);
+  const [lookups, setLookups] = useState<ReferenceLookup[]>(
+    cachedModalMeta?.lookups ?? []
+  );
   const [loading, setLoading] = useState(true);
+  const [openingId, setOpeningId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [adminIncludePending, setAdminIncludePending] = useState(false);
@@ -91,29 +118,15 @@ export function PatientOperationsBoard({
     tab: "demographics" | ExamKind;
   } | null>(null);
 
-  const loadMetadata = useCallback(async () => {
-    const [bRes, dRes, lRes] = await Promise.all([
-      fetch("/api/batches"),
-      fetch("/api/doctors"),
-      fetch("/api/settings/lookups"),
-    ]);
-    if (bRes.ok) {
-      const bJson = await bRes.json();
-      setBatches(bJson.batches ?? []);
-      if (!selectedBatchId && bJson.batches?.length) {
-        const active = bJson.batches.find((b: ComplianceBatch) => b.is_active) ?? bJson.batches[0];
-        setSelectedBatchId(active.id);
-      }
-    }
-    if (dRes.ok) {
-      const dJson = await dRes.json();
-      setDoctors(dJson.doctors ?? []);
-    }
-    if (lRes.ok) {
-      const lJson = await lRes.json();
-      setLookups(lJson.lookups ?? []);
-    }
-  }, [selectedBatchId]);
+  const batchesLoadedRef = useRef(false);
+
+  // Debounce search input by 250ms to avoid firing a query on every keystroke
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(searchInput.trim());
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
 
   const loadPatients = useCallback(async () => {
     setLoading(true);
@@ -125,13 +138,18 @@ export function PatientOperationsBoard({
         filter: statusFilter,
       });
       if (selectedBatchId) params.set("batchId", selectedBatchId);
-      if (search.trim()) params.set("search", search.trim());
+      if (debouncedSearch) params.set("search", debouncedSearch);
       if (companyFilter) params.set("company", companyFilter);
+      if (!batchesLoadedRef.current) params.set("includeBatches", "true");
 
       const res = await fetch(`/api/patients?${params.toString()}`);
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || "Failed to load patients");
 
+      if (Array.isArray(json.batches)) {
+        setBatches(json.batches);
+        batchesLoadedRef.current = true;
+      }
       setPatients(json.patients ?? []);
       setTotal(json.total ?? 0);
       setCompanies(json.companies ?? []);
@@ -142,20 +160,64 @@ export function PatientOperationsBoard({
     } finally {
       setLoading(false);
     }
-  }, [page, pageSize, statusFilter, selectedBatchId, search, companyFilter]);
-
-  useEffect(() => {
-    loadMetadata();
-  }, [loadMetadata]);
+  }, [page, pageSize, statusFilter, selectedBatchId, debouncedSearch, companyFilter]);
 
   useEffect(() => {
     loadPatients();
   }, [loadPatients]);
 
+  /**
+   * Lazily fetches the full patient record + cached doctors/lookups ONLY when opening the editor modal.
+   */
+  async function handleOpenEditor(
+    patientSummary: PatientSummaryItem,
+    tab: "demographics" | ExamKind
+  ) {
+    setOpeningId(patientSummary.id);
+    setError(null);
+    try {
+      const patientPromise = fetch(`/api/patients/${patientSummary.id}`).then((r) =>
+        r.json()
+      );
+
+      let metaPromise: Promise<{ doctors: Doctor[]; lookups: ReferenceLookup[] }>;
+      if (cachedModalMeta) {
+        metaPromise = Promise.resolve(cachedModalMeta);
+      } else {
+        metaPromise = Promise.all([
+          fetch("/api/doctors").then((r) => (r.ok ? r.json() : { doctors: [] })),
+          fetch("/api/settings/lookups").then((r) =>
+            r.ok ? r.json() : { lookups: [] }
+          ),
+        ]).then(([dJson, lJson]) => {
+          const meta = {
+            doctors: (dJson.doctors ?? []) as Doctor[],
+            lookups: (lJson.lookups ?? []) as ReferenceLookup[],
+          };
+          cachedModalMeta = meta;
+          setDoctors(meta.doctors);
+          setLookups(meta.lookups);
+          return meta;
+        });
+      }
+
+      const [patJson] = await Promise.all([patientPromise, metaPromise]);
+      if (!patJson?.patient) {
+        throw new Error(patJson?.error || "Failed to load full patient record");
+      }
+
+      setEditing({ patient: patJson.patient as NormalizedPatientRow, tab });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to open patient editor");
+    } finally {
+      setOpeningId(null);
+    }
+  }
+
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const activeBatch = batches.find((b) => b.id === selectedBatchId) ?? null;
 
-  async function handleDownloadSingle(patient: NormalizedPatientRow) {
+  async function handleDownloadSingle(patient: PatientSummaryItem) {
     setDownloadingId(patient.id);
     setError(null);
     try {
@@ -206,9 +268,13 @@ export function PatientOperationsBoard({
     }
   }
 
-  async function handleDeletePatient(patient: NormalizedPatientRow) {
+  async function handleDeletePatient(patient: PatientSummaryItem) {
     if (userRole !== "admin") return;
-    if (!confirm(`Permanently delete ${patient.employee_name} and all their exam records?`)) {
+    if (
+      !confirm(
+        `Permanently delete ${patient.employee_name} and all their exam records?`
+      )
+    ) {
       return;
     }
     const res = await fetch(`/api/patients/${patient.id}`, { method: "DELETE" });
@@ -222,8 +288,7 @@ export function PatientOperationsBoard({
     }
   }
 
-  function toggleSelect(patient: NormalizedPatientRow) {
-    // Encoders can only select fully QC-approved patients for bulk ZIP
+  function toggleSelect(patient: PatientSummaryItem) {
     const canSelect =
       userRole === "admin"
         ? patient.isReadyForRelease || adminIncludePending
@@ -413,7 +478,8 @@ export function PatientOperationsBoard({
           {flaggedPatientsOnPage.length > 0 && (
             <div className="mt-3 space-y-2">
               {flaggedPatientsOnPage.slice(0, 5).map((p) => {
-                const flaggedExams: Array<{ kind: ExamKind; label: string; note: string }> = [];
+                const flaggedExams: Array<{ kind: ExamKind; label: string; note: string }> =
+                  [];
                 if (p.ape?.qc_status === "flagged") {
                   flaggedExams.push({
                     kind: "ape",
@@ -456,8 +522,9 @@ export function PatientOperationsBoard({
                       {flaggedExams.map((fe) => (
                         <button
                           key={fe.kind}
-                          onClick={() => setEditing({ patient: p, tab: fe.kind })}
-                          className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700"
+                          disabled={openingId === p.id}
+                          onClick={() => handleOpenEditor(p, fe.kind)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
                         >
                           <Edit3 className="h-3.5 w-3.5" />
                           Edit & Resubmit {fe.label}
@@ -517,9 +584,9 @@ export function PatientOperationsBoard({
             <div className="relative">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
               <input
-                value={search}
+                value={searchInput}
                 onChange={(e) => {
-                  setSearch(e.target.value);
+                  setSearchInput(e.target.value);
                   setPage(1);
                 }}
                 placeholder="Search name, HMO, company..."
@@ -626,7 +693,34 @@ export function PatientOperationsBoard({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {!loading && patients.length === 0 ? (
+              {loading && patients.length === 0 ? (
+                Array.from({ length: 6 }).map((_, idx) => (
+                  <tr key={idx} className="animate-pulse">
+                    <td className="px-4 py-3.5">
+                      <div className="h-4 w-4 rounded bg-slate-200" />
+                    </td>
+                    <td className="px-3 py-3.5">
+                      <div className="h-4 w-44 rounded bg-slate-200" />
+                      <div className="mt-1.5 h-3 w-32 rounded bg-slate-100" />
+                    </td>
+                    <td className="px-3 py-3.5">
+                      <div className="h-3.5 w-24 rounded bg-slate-200" />
+                    </td>
+                    <td className="px-3 py-3.5">
+                      <div className="h-5 w-20 rounded-full bg-slate-100" />
+                    </td>
+                    <td className="px-3 py-3.5">
+                      <div className="h-5 w-20 rounded-full bg-slate-100" />
+                    </td>
+                    <td className="px-3 py-3.5">
+                      <div className="h-5 w-20 rounded-full bg-slate-100" />
+                    </td>
+                    <td className="px-3 py-3.5 text-right">
+                      <div className="ml-auto h-7 w-28 rounded-lg bg-slate-100" />
+                    </td>
+                  </tr>
+                ))
+              ) : !loading && patients.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="px-6 py-12 text-center text-slate-500">
                     <FileSpreadsheet className="mx-auto mb-2 h-8 w-8 text-slate-300" />
@@ -634,7 +728,8 @@ export function PatientOperationsBoard({
                       No matching patients found
                     </div>
                     <p className="mt-1 text-xs">
-                      Try clearing your filter or upload a Compliance Report in the Upload Center.
+                      Try clearing your filter or upload a Compliance Report in the Upload
+                      Center.
                     </p>
                   </td>
                 </tr>
@@ -651,6 +746,8 @@ export function PatientOperationsBoard({
                     : userRole === "admin" && adminIncludePending
                     ? "Admin Override: Export available preliminary PDFs"
                     : "Disabled until APE Lab, MER, and Chest X-Ray are all QC-approved by Doctors";
+
+                  const isOpening = openingId === p.id;
 
                   return (
                     <tr key={p.id} className="hover:bg-slate-50/70">
@@ -686,15 +783,16 @@ export function PatientOperationsBoard({
                         <div className="font-mono text-slate-800">
                           {p.hmo_no || "No HMO"}
                         </div>
-                        <div className="mt-0.5 truncate max-w-[180px] text-slate-500">
+                        <div className="mt-0.5 max-w-[180px] truncate text-slate-500">
                           {p.package_tests || "BASIC 5"}
                           {p.additional_tests ? ` + ${p.additional_tests}` : ""}
                         </div>
                       </td>
                       <td className="px-3 py-3">
                         <button
-                          onClick={() => setEditing({ patient: p, tab: "ape" })}
-                          className="transition hover:opacity-80"
+                          disabled={isOpening}
+                          onClick={() => handleOpenEditor(p, "ape")}
+                          className="transition hover:opacity-80 disabled:opacity-50"
                           title="Open APE Lab record"
                         >
                           <ExamStatusBadge status={p.ape?.qc_status ?? "missing"} />
@@ -702,8 +800,9 @@ export function PatientOperationsBoard({
                       </td>
                       <td className="px-3 py-3">
                         <button
-                          onClick={() => setEditing({ patient: p, tab: "mer" })}
-                          className="transition hover:opacity-80"
+                          disabled={isOpening}
+                          onClick={() => handleOpenEditor(p, "mer")}
+                          className="transition hover:opacity-80 disabled:opacity-50"
                           title="Open MER record"
                         >
                           <ExamStatusBadge status={p.mer?.qc_status ?? "missing"} />
@@ -711,8 +810,9 @@ export function PatientOperationsBoard({
                       </td>
                       <td className="px-3 py-3">
                         <button
-                          onClick={() => setEditing({ patient: p, tab: "xray" })}
-                          className="transition hover:opacity-80"
+                          disabled={isOpening}
+                          onClick={() => handleOpenEditor(p, "xray")}
+                          className="transition hover:opacity-80 disabled:opacity-50"
                           title="Open Chest X-Ray record"
                         >
                           <ExamStatusBadge status={p.xray?.qc_status ?? "missing"} />
@@ -721,10 +821,15 @@ export function PatientOperationsBoard({
                       <td className="px-3 py-3 text-right">
                         <div className="inline-flex items-center gap-1.5">
                           <button
-                            onClick={() => setEditing({ patient: p, tab: "ape" })}
-                            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                            disabled={isOpening}
+                            onClick={() => handleOpenEditor(p, "ape")}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
                           >
-                            <Edit3 className="h-3.5 w-3.5" />
+                            {isOpening ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Edit3 className="h-3.5 w-3.5" />
+                            )}
                             Encode
                           </button>
 

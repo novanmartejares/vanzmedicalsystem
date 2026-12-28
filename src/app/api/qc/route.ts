@@ -53,9 +53,11 @@ export async function GET(request: Request) {
   for (const kind of allowedKinds) {
     let query = supabase
       .from(tableMap[kind])
-      .select("*, patients!inner(*)")
+      .select(
+        "*, patients!inner(id, employee_name, company, age, gender, hmo_no, employee_no, package_tests, additional_tests, compliance_status)"
+      )
       .order("updated_at", { ascending: false })
-      .limit(250);
+      .limit(100);
 
     if (statusFilter === "pending_qc") {
       query = query.eq("qc_status", "pending_qc");
