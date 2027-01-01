@@ -72,7 +72,19 @@ interface PatientSummaryItem {
 }
 
 // Module-level cache for doctors & lookups so opening the modal multiple times needs 0 extra requests
-let cachedModalMeta: { doctors: Doctor[]; lookups: ReferenceLookup[] } | null = null;
+let cachedModalMeta: {
+  version: string;
+  doctors: Doctor[];
+  lookups: ReferenceLookup[];
+} | null = null;
+
+function getClinicMetaVersion(): string {
+  try {
+    return sessionStorage.getItem("clinic_meta_version") ?? "0";
+  } catch {
+    return "0";
+  }
+}
 
 export function PatientOperationsBoard({
   mode,
@@ -190,8 +202,9 @@ export function PatientOperationsBoard({
         r.json()
       );
 
+      const currentMetaVersion = getClinicMetaVersion();
       let metaPromise: Promise<{ doctors: Doctor[]; lookups: ReferenceLookup[] }>;
-      if (cachedModalMeta) {
+      if (cachedModalMeta && cachedModalMeta.version === currentMetaVersion) {
         metaPromise = Promise.resolve(cachedModalMeta);
       } else {
         metaPromise = Promise.all([
@@ -201,6 +214,7 @@ export function PatientOperationsBoard({
           ),
         ]).then(([dJson, lJson]) => {
           const meta = {
+            version: currentMetaVersion,
             doctors: (dJson.doctors ?? []) as Doctor[],
             lookups: (lJson.lookups ?? []) as ReferenceLookup[],
           };

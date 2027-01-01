@@ -31,9 +31,29 @@ export async function PATCH(
     }
 
     const supabase = await createClient();
+    const patch: Record<string, unknown> = {};
+    if (parsed.data.code !== undefined) {
+      patch.code = parsed.data.code?.trim() || null;
+    }
+    if (parsed.data.label !== undefined) {
+      patch.label = parsed.data.label.trim();
+    }
+    if (parsed.data.value !== undefined) {
+      patch.value = parsed.data.value === "" ? null : parsed.data.value;
+    }
+    if (parsed.data.secondary_value !== undefined) {
+      patch.secondary_value = parsed.data.secondary_value?.trim() || null;
+    }
+    if (parsed.data.sort_order !== undefined) {
+      patch.sort_order = parsed.data.sort_order;
+    }
+    if (parsed.data.is_active !== undefined) {
+      patch.is_active = parsed.data.is_active;
+    }
+
     const { data, error } = await supabase
       .from("reference_lookups")
-      .update(parsed.data)
+      .update(patch)
       .eq("id", id)
       .select("*")
       .single();
